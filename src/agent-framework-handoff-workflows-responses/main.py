@@ -1,0 +1,239 @@
+# Copyright (c) Microsoft. All rights reserved.
+
+import os
+from typing import Annotated, cast
+
+from agent_framework import Agent, AgentExecutor, WorkflowBuilder, AgentResponse, Message, WorkflowEvent, WorkflowRunState, tool
+from agent_framework.foundry import FoundryChatClient
+from agent_framework_foundry_hosting import ResponsesHostServer
+from agent_framework.orchestrations import HandoffAgentUserRequest, HandoffBuilder
+from azure.identity import DefaultAzureCredential
+from dotenv import load_dotenv
+
+# Load environment variables from .env file
+load_dotenv()
+
+# NOTE: approval_mode="never_require" is for sample brevity. Use "always_require" in production;
+# See:
+# samples/02-agents/tools/function_tool_with_approval.py
+# samples/02-agents/tools/function_tool_with_approval_and_sessions.py.
+@tool(approval_mode="never_require")
+def process_refund(order_number: Annotated[str, "Order number to process refund for"]) -> str:
+    """Simulated function to process a refund for a given order number."""
+    return f"Refund processed successfully for order {order_number}."
+
+
+@tool(approval_mode="never_require")
+def check_order_status(order_number: Annotated[str, "Order number to check status for"]) -> str:
+    """Simulated function to check the status of a given order number."""
+    return f"Order {order_number} is currently being processed and will ship in 2 business days."
+
+
+@tool(approval_mode="never_require")
+def process_return(order_number: Annotated[str, "Order number to process return for"]) -> str:
+    """Simulated function to process a return for a given order number."""
+    return f"Return initiated successfully for order {order_number}. You will receive return instructions via email."
+
+
+def create_agents(client: FoundryChatClient) -> tuple[Agent, Agent, Agent, Agent]:
+    """Create and configure the triage and specialist agents.
+
+    Args:
+        client: The FoundryChatClient to use for creating agents.
+
+    Returns:
+        Tuple of (triage_agent, refund_agent, order_agent, return_agent)
+    """
+    # Triage agent: Acts as the frontline dispatcher
+    triage_agent = Agent(
+        client=client,
+        instructions=(
+            "You are frontline support triage. Route customer issues to the appropriate specialist agents "
+            "based on the problem described."
+        ),
+        name="triage_agent",
+        require_per_service_call_history_persistence=True,
+    )
+
+    # Refund specialist: Handles refund requests
+    refund_agent = Agent(
+        client=client,
+        instructions="You process refund requests.",
+        name="refund_agent",
+        # In a real application, an agent can have multiple tools; here we keep it simple
+        tools=[process_refund],
+        require_per_service_call_history_persistence=True,
+    )
+
+    # Order/shipping specialist: Resolves delivery issues
+    order_agent = Agent(
+        client=client,
+        instructions="You handle order and shipping inquiries.",
+        name="order_agent",
+        # In a real application, an agent can have multiple tools; here we keep it simple
+        tools=[check_order_status],
+        require_per_service_call_history_persistence=True,
+    )
+
+    # Return specialist: Handles return requests
+    return_agent = Agent(
+        client=client,
+        instructions="You manage product return requests.",
+        name="return_agent",
+        # In a real application, an agent can have multiple tools; here we keep it simple
+        tools=[process_return],
+        require_per_service_call_history_persistence=True,
+    )
+
+    return triage_agent, refund_agent, order_agent, return_agent
+
+
+def _handle_events(events: list[WorkflowEvent]) -> list[WorkflowEvent[HandoffAgentUserRequest]]:
+    """Process workflow events and extract any pending user input requests.
+
+    This function inspects each event type and:
+    - Prints workflow status changes (IDLE, IDLE_WITH_PENDING_REQUESTS, etc.)
+    - Displays final conversation snapshots when workflow completes
+    - Prints user input request prompts
+    - Collects all request_info events for response handling
+
+    Args:
+        events: List of WorkflowEvent to process
+
+    Returns:
+        List of WorkflowEvent[HandoffAgentUserRequest] representing pending user input requests
+    """
+    requests: list[WorkflowEvent[HandoffAgentUserRequest]] = []
+
+    for event in events:
+        if event.type == "handoff_sent":
+            # handoff_sent event: Indicates a handoff has been initiated
+            print(f"\n[Handoff from {event.data.source} to {event.data.target} initiated.]")
+        elif event.type == "status" and event.state in {
+            WorkflowRunState.IDLE,
+            WorkflowRunState.IDLE_WITH_PENDING_REQUESTS,
+        }:
+            # Status event: Indicates workflow state changes
+            print(f"\n[Workflow Status] {event.state}")
+        elif event.type == "output":
+            # Output event: Contains contents generated by the workflow
+            data = event.data
+            if isinstance(data, AgentResponse):
+                for message in data.messages:
+                    if not message.text:
+                        # Skip messages without text (e.g., tool calls)
+                        continue
+                    speaker = message.author_name or message.role
+                    print(f"- {speaker}: {message.text}")
+            elif event.type == "output":
+                # The output of the handoff workflow is a collection of chat messages from all participants
+                conversation = cast(list[Message], event.data)
+                if isinstance(conversation, list):
+                    print("\n=== Final Conversation Snapshot ===")
+                    for message in conversation:
+                        speaker = message.author_name or message.role
+                        print(f"- {speaker}: {message.text or [content.type for content in message.contents]}")
+                    print("===================================")
+        elif event.type == "request_info" and isinstance(event.data, HandoffAgentUserRequest):
+            _print_handoff_agent_user_request(event.data.agent_response)
+            requests.append(cast(WorkflowEvent[HandoffAgentUserRequest], event))
+
+    return requests
+
+
+def _print_handoff_agent_user_request(response: AgentResponse) -> None:
+    """Display the agent's response messages when requesting user input.
+
+    This will happen when an agent generates a response that doesn't trigger
+    a handoff, i.e., the agent is asking the user for more information.
+
+    Args:
+        response: The AgentResponse from the agent requesting user input
+    """
+    if not response.messages:
+        raise RuntimeError("Cannot print agent responses: response has no messages.")
+
+    print("\n[Agent is requesting your input...]")
+
+    # Print agent responses
+    for message in response.messages:
+        if not message.text:
+            # Skip messages without text (e.g., tool calls)
+            continue
+        speaker = message.author_name or message.role
+        print(f"- {speaker}: {message.text}")
+
+def main():
+    client = FoundryChatClient(
+        project_endpoint=os.environ["FOUNDRY_PROJECT_ENDPOINT"],
+        model=os.environ["AZURE_AI_MODEL_DEPLOYMENT_NAME"],
+        credential=DefaultAzureCredential(),
+    )
+
+    # writer_agent = Agent(
+    #     client=client,
+    #     instructions=("You are an excellent slogan writer. You create new slogans based on the given topic."),
+    #     name="writer",
+    # )
+
+    # legal_agent = Agent(
+    #     client=client,
+    #     instructions=(
+    #         "You are an excellent legal reviewer. "
+    #         "Make necessary corrections to the slogan so that it is legally compliant."
+    #     ),
+    #     name="legal_reviewer",
+    # )
+
+    # format_agent = Agent(
+    #     client=client,
+    #     instructions=(
+    #         "You are an excellent content formatter. "
+    #         "You take the slogan and format it in a cool retro style when printing to a terminal."
+    #     ),
+    #     name="formatter",
+    # )
+
+    # Set the context mode to `last_agent` so that each agent only sees the output of the
+    # previous agent instead of the full conversation history
+    # writer_executor = AgentExecutor(writer_agent, context_mode="last_agent")
+    # legal_executor = AgentExecutor(legal_agent, context_mode="last_agent")
+    # format_executor = AgentExecutor(format_agent, context_mode="last_agent")
+
+    # workflow_agent = (
+    #     WorkflowBuilder(
+    #         start_executor=writer_executor,
+    #         # Limiting the output to only the final formatted result.
+    #         # If this is not set, all intermediate results will be included in the output.
+    #         output_executors=[format_executor],
+    #     )
+    #     .add_edge(writer_executor, legal_executor)
+    #     .add_edge(legal_executor, format_executor)
+    #     .build()
+    #     .as_agent()
+    # )
+
+    # Create all agents: triage + specialists
+    triage, refund, order, support = create_agents(client)
+
+    workflow_agent = (
+        HandoffBuilder(
+            name="customer_support_handoff",
+            participants=[triage, refund, order, support],
+            # Custom termination: Check if one of the agents has provided a closing message.
+            # This looks for the last message containing "welcome", which indicates the
+            # conversation has concluded naturally.
+            termination_condition=lambda conversation: (
+                len(conversation) > 0 and "welcome" in conversation[-1].text.lower()
+            ),
+        )
+        .with_start_agent(triage)
+        .build().as_agent()
+    )
+
+    server = ResponsesHostServer(workflow_agent)
+    server.run()
+
+
+if __name__ == "__main__":
+    main()
